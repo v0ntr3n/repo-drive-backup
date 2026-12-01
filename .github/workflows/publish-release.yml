@@ -13,6 +13,11 @@ on:
         required: false
         default: ""
         type: string
+      platforms:
+        description: Comma-separated platforms (windows-amd64,linux-amd64,darwin-arm64,darwin-amd64) or 'all'
+        required: false
+        default: all
+        type: string
       draft:
         description: Keep release as draft after uploading assets
         required: false
@@ -49,8 +54,9 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      matrix: ${{ steps.meta.outputs.matrix }}
     steps:
-      - name: Resolve version and ensure draft release
+      - name: Resolve version, matrix, and ensure draft release
         id: meta
         shell: bash
         env:
@@ -58,6 +64,7 @@ jobs:
           TARGET_TOKEN: ${{ secrets.RELEASE_TARGET_TOKEN }}
           TARGET_REF: ${{ inputs.target_ref }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
@@ -72,6 +79,54 @@ jobs:
             echo "Invalid target_ref input."
             exit 1
           fi
+
+          MATRIX_JSON="$(python3 - "$INPUT_PLATFORMS" << 'PY'
+          import json, sys
+
+          catalog = [
+              {
+                  "platform": "windows-amd64",
+                  "os": "windows-latest",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "archive": "zip",
+                  "ext": ".exe",
+              },
+              {
+                  "platform": "linux-amd64",
+                  "os": "ubuntu-24.04",
+                  "rust_target": "x86_64-unknown-linux-gnu",
+                  "archive": "tar.gz",
+                  "ext": "",
+              },
+              {
+                  "platform": "darwin-arm64",
+                  "os": "macos-15-intel",
+                  "rust_target": "aarch64-apple-darwin",
+                  "archive": "tar.gz",
+                  "ext": "",
+              },
+              {
+                  "platform": "darwin-amd64",
+                  "os": "macos-15-intel",
+                  "rust_target": "x86_64-apple-darwin",
+                  "archive": "tar.gz",
+                  "ext": "",
+              },
+          ]
+          raw = (sys.argv[1] or "all").strip().lower()
+          if raw in ("", "all"):
+              selected = catalog
+          else:
+              wanted = {p.strip() for p in raw.split(",") if p.strip()}
+              selected = [c for c in catalog if c["platform"] in wanted]
+              unknown = wanted - {c["platform"] for c in selected}
+              if unknown:
+                  raise SystemExit(f"Unsupported platform(s): {', '.join(sorted(unknown))}")
+          if not selected:
+              raise SystemExit("No platforms selected.")
+          print(json.dumps({"include": selected}, separators=(",", ":")))
+          PY
+          )"
 
           src="$RUNNER_TEMP/src"
           rm -rf -- "$src"
@@ -136,6 +191,7 @@ jobs:
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
 
       - name: Cleanup workspace
         if: always()
@@ -149,28 +205,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: windows-amd64
-            os: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            archive: zip
-            ext: ".exe"
-          - platform: linux-amd64
-            os: ubuntu-24.04
-            rust_target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            ext: ""
-          - platform: darwin-arm64
-            os: macos-latest
-            rust_target: aarch64-apple-darwin
-            archive: tar.gz
-            ext: ""
-          - platform: darwin-amd64
-            os: macos-latest
-            rust_target: x86_64-apple-darwin
-            archive: tar.gz
-            ext: ""
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
