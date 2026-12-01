@@ -1,0 +1,479 @@
+name: Build & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Source branch, tag, or commit SHA
+        required: true
+        default: main
+        type: string
+      tag:
+        description: Release tag override (leave empty to derive v<version> from Cargo.toml)
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: Keep release as draft after uploading assets
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: Mark release as prerelease
+        required: false
+        default: false
+        type: boolean
+      run_tests:
+        description: Run workspace tests on Linux before building
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    name: Prepare Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+    steps:
+      - name: Resolve version and ensure draft release
+        id: meta
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.RELEASE_TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.RELEASE_TARGET_TOKEN }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          INPUT_TAG: ${{ inputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TARGET_REPO" || -z "$TARGET_TOKEN" ]]; then
+            echo "Missing required release repository secrets."
+            exit 1
+          fi
+          echo "::add-mask::${TARGET_REPO}"
+          echo "::add-mask::${TARGET_REPO##*/}"
+
+          if [[ ! "$TARGET_REF" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]]; then
+            echo "Invalid target_ref input."
+            exit 1
+          fi
+
+          src="$RUNNER_TEMP/src"
+          rm -rf -- "$src"
+          mkdir -m 700 -p "$src"
+          git -C "$src" init -q
+          git -C "$src" remote add origin "https://github.com/${TARGET_REPO}.git"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 | tr -d '\r\n')"
+          export GIT_TERMINAL_PROMPT=0
+
+          if ! git -C "$src" fetch -q --depth=1 origin "$TARGET_REF" >/dev/null 2>&1; then
+            echo "Failed to fetch target repository ref."
+            exit 1
+          fi
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+          git -C "$src" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD >/dev/null 2>&1
+          COMMIT_SHA="$(git -C "$src" rev-parse HEAD)"
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+              echo "Invalid tag input."
+              exit 1
+            fi
+            TAG="$INPUT_TAG"
+          else
+            VERSION="$(python3 - "$src/Cargo.toml" << 'PY'
+          import pathlib, sys, tomllib
+          data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          ver = (data.get("workspace", {}).get("package", {}).get("version")
+                 or data.get("package", {}).get("version")
+                 or "")
+          if not ver:
+              raise SystemExit("Unable to determine version from Cargo.toml")
+          print(ver)
+          PY
+          )"
+            TAG="v${VERSION}"
+          fi
+
+          export GH_TOKEN="$TARGET_TOKEN"
+          if ! gh release view "$TAG" -R "$TARGET_REPO" >/dev/null 2>&1; then
+            extra_args=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              extra_args+=(--prerelease)
+            fi
+            if ! err="$(gh release create "$TAG" \
+              --draft \
+              --target "$COMMIT_SHA" \
+              --title "$TAG" \
+              --generate-notes \
+              "${extra_args[@]}" \
+              -R "$TARGET_REPO" 2>&1 >/dev/null)"; then
+              echo "Failed to create draft release for ${TAG}: ${err}"
+              exit 1
+            fi
+            echo "Created draft release ${TAG}."
+          else
+            echo "Reusing existing release ${TAG}."
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Cleanup workspace
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/src"
+
+  build:
+    needs: prepare
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-amd64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            archive: zip
+            ext: ".exe"
+          - platform: linux-amd64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+          - platform: darwin-arm64
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - platform: darwin-amd64
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            archive: tar.gz
+            ext: ""
+    steps:
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            libvulkan1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Fetch private source
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.RELEASE_TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.RELEASE_TARGET_TOKEN }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${TARGET_REPO}"
+          echo "::add-mask::${TARGET_REPO##*/}"
+
+          if command -v cygpath >/dev/null 2>&1; then
+            RT="$(cygpath -u "$RUNNER_TEMP")"
+          else
+            RT="$RUNNER_TEMP"
+          fi
+          src="$RT/src"
+          rm -rf -- "$src"
+          mkdir -p "$src"
+          chmod 700 "$src" || true
+          git -C "$src" init -q
+          git -C "$src" remote add origin "https://github.com/${TARGET_REPO}.git"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 | tr -d '\r\n')"
+          export GIT_TERMINAL_PROMPT=0
+
+          if ! git -C "$src" fetch -q --depth=1 origin "$COMMIT_SHA" >/dev/null 2>&1; then
+            git -C "$src" fetch -q --depth=1 origin "$TARGET_REF" >/dev/null 2>&1
+          fi
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+          git -C "$src" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD >/dev/null 2>&1
+          echo "Checked out target revision."
+
+      - name: Run workspace tests
+        if: inputs.run_tests == true && matrix.platform == 'linux-amd64'
+        shell: bash
+        env:
+          RUNE_CREDENTIALS: memory
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          cargo test --workspace --locked --quiet
+
+      - name: Build release binary
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          if command -v cygpath >/dev/null 2>&1; then
+            RT="$(cygpath -u "$RUNNER_TEMP")"
+          else
+            RT="$RUNNER_TEMP"
+          fi
+          cd "$RT/src"
+          cargo build --release --locked --target "$RUST_TARGET" --quiet
+          echo "Release build completed for ${RUST_TARGET}."
+
+      - name: Package and upload release assets
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.RELEASE_TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.RELEASE_TARGET_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          ARCHIVE_TYPE: ${{ matrix.archive }}
+          BIN_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${TARGET_REPO}"
+          echo "::add-mask::${TARGET_REPO##*/}"
+
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            PY=python3
+          else
+            PY=python
+          fi
+
+          "$PY" - << 'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import tarfile
+          import time
+          import urllib.request
+          import zipfile
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          src = runner_temp / "src"
+          pkg_root = runner_temp / "pkg"
+          dist_root = runner_temp / "dist"
+          tag = os.environ["TAG"]
+          platform = os.environ["PLATFORM"]
+          rust_target = os.environ["RUST_TARGET"]
+          archive_type = os.environ["ARCHIVE_TYPE"]
+          bin_ext = os.environ["BIN_EXT"]
+          target_repo = os.environ["TARGET_REPO"]
+          target_token = os.environ["TARGET_TOKEN"]
+
+          for d in (pkg_root, dist_root):
+              if d.exists():
+                  shutil.rmtree(d)
+              d.mkdir(parents=True, exist_ok=True)
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  cwd=src,
+                  text=True,
+              )
+          )
+          bins = []
+          for pkg in meta.get("packages", []):
+              for t in pkg.get("targets", []):
+                  if "bin" in t.get("kind", []):
+                      bins.append(t["name"])
+          if not bins:
+              raise SystemExit("No binary target found in workspace")
+          bin_name = bins[0]
+
+          built_bin = src / "target" / rust_target / "release" / f"{bin_name}{bin_ext}"
+          if not built_bin.is_file():
+              raise SystemExit("Expected release binary missing")
+
+          bundle_name = f"{bin_name}-{tag}-{platform}"
+          stage_dir = pkg_root / bundle_name
+          stage_dir.mkdir(parents=True, exist_ok=True)
+
+          dest_bin = stage_dir / f"{bin_name}{bin_ext}"
+          shutil.copy2(built_bin, dest_bin)
+          if not bin_ext:
+              dest_bin.chmod(0o755)
+
+          for doc_name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+              doc_path = src / doc_name
+              if doc_path.is_file():
+                  shutil.copy2(doc_path, stage_dir / doc_name)
+
+          # Bundle pinned platform sidecar binaries if resources/*.pins.json declares this platform
+          res_dir = src / "resources"
+          if res_dir.is_dir():
+              for pins_file in sorted(res_dir.glob("*.pins.json")):
+                  pins = json.loads(pins_file.read_text(encoding="utf-8"))
+                  entry = pins.get("assets", {}).get(platform)
+                  if not entry:
+                      continue
+                  url = entry["url"]
+                  expected_arc_sha = entry["sha256"].lower()
+                  expected_bin_sha = entry["binarySha256"].lower()
+                  arc_kind = entry["archiveType"]
+                  sidecar_name = entry["binaryName"]
+
+                  req = urllib.request.Request(url, headers={"User-Agent": "release-builder"})
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      raw_arc = resp.read()
+                  actual_arc_sha = hashlib.sha256(raw_arc).hexdigest().lower()
+                  if actual_arc_sha != expected_arc_sha:
+                      raise SystemExit("Pinned asset archive checksum mismatch")
+
+                  tmp_arc = pkg_root / f"_sidecar.{arc_kind}"
+                  tmp_arc.write_bytes(raw_arc)
+
+                  bin_bytes = None
+                  if arc_kind == "zip":
+                      with zipfile.ZipFile(tmp_arc, "r") as zf:
+                          for info in zf.infolist():
+                              if not info.is_dir() and pathlib.PurePosixPath(info.filename).name == sidecar_name:
+                                  bin_bytes = zf.read(info)
+                                  break
+                  elif arc_kind == "tar.gz":
+                      with tarfile.open(tmp_arc, "r:gz") as tf:
+                          for member in tf.getmembers():
+                              if member.isfile() and pathlib.PurePosixPath(member.name).name == sidecar_name:
+                                  fobj = tf.extractfile(member)
+                                  if fobj is not None:
+                                      bin_bytes = fobj.read()
+                                      break
+                  tmp_arc.unlink(missing_ok=True)
+
+                  if bin_bytes is None:
+                      raise SystemExit("Pinned sidecar binary not found inside archive")
+                  actual_bin_sha = hashlib.sha256(bin_bytes).hexdigest().lower()
+                  if actual_bin_sha != expected_bin_sha:
+                      raise SystemExit("Pinned sidecar binary checksum mismatch")
+
+                  sidecar_out = stage_dir / "resources" / "bin" / sidecar_name
+                  sidecar_out.parent.mkdir(parents=True, exist_ok=True)
+                  sidecar_out.write_bytes(bin_bytes)
+                  if not sidecar_name.endswith(".exe"):
+                      sidecar_out.chmod(0o755)
+
+          if archive_type == "zip":
+              archive_path = dist_root / f"{bundle_name}.zip"
+              with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                  for p in sorted(stage_dir.rglob("*")):
+                      if p.is_file():
+                          rel = p.relative_to(pkg_root).as_posix()
+                          zf.write(p, rel)
+          else:
+              archive_path = dist_root / f"{bundle_name}.tar.gz"
+              with tarfile.open(archive_path, "w:gz") as tf:
+                  for p in sorted(stage_dir.rglob("*")):
+                      if p.is_file():
+                          rel = p.relative_to(pkg_root).as_posix()
+                          ti = tf.gettarinfo(str(p), arcname=rel)
+                          if p == dest_bin or p.parent.name == "bin":
+                              ti.mode = 0o755
+                          else:
+                              ti.mode = 0o644
+                          with p.open("rb") as fh:
+                              tf.addfile(ti, fh)
+
+          h = hashlib.sha256()
+          with archive_path.open("rb") as fh:
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  h.update(chunk)
+          sha_path = dist_root / f"{archive_path.name}.sha256"
+          sha_path.write_text(f"{h.hexdigest()}  {archive_path.name}\n", encoding="utf-8")
+          print(f"Packaged release asset for {platform}.")
+
+          env = os.environ.copy()
+          env["GH_TOKEN"] = target_token
+          cmd = [
+              "gh", "release", "upload", tag,
+              str(archive_path), str(sha_path),
+              "--clobber", "-R", target_repo,
+          ]
+          last_err = ""
+          for attempt in range(1, 4):
+              res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+              if res.returncode == 0:
+                  print(f"Uploaded release assets for {platform}.")
+                  break
+              last_err = res.stderr.strip()
+              time.sleep(attempt * 5)
+          else:
+              raise SystemExit(f"Failed to upload release assets for {platform}: {last_err}")
+          PY
+
+      - name: Cleanup workspace
+        if: always()
+        shell: bash
+        run: |
+          if command -v cygpath >/dev/null 2>&1; then
+            RT="$(cygpath -u "$RUNNER_TEMP")"
+          else
+            RT="$RUNNER_TEMP"
+          fi
+          rm -rf -- "$RT/src" "$RT/pkg" "$RT/dist"
+
+  publish:
+    needs: [prepare, build]
+    name: Publish Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Finalize release
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.RELEASE_TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.RELEASE_TARGET_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          KEEP_DRAFT: ${{ inputs.draft }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${TARGET_REPO}"
+          echo "::add-mask::${TARGET_REPO##*/}"
+
+          export GH_TOKEN="$TARGET_TOKEN"
+          if [[ "$KEEP_DRAFT" == "true" ]]; then
+            echo "Release ${TAG} left as draft."
+          else
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --draft=false --prerelease=true -R "$TARGET_REPO" >/dev/null 2>&1
+            else
+              gh release edit "$TAG" --draft=false --prerelease=false -R "$TARGET_REPO" >/dev/null 2>&1
+            fi
+            echo "Published release ${TAG}."
+          fi
